@@ -738,8 +738,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   let runtime: Runtime | undefined;
-  let runtimeInit: Promise<Runtime> | undefined;
+  let runtimeInit: Promise<Runtime | undefined> | undefined;
+  let disposed = false;
   let gitBranchPromise: Promise<void> | undefined;
+  let gitBranchTimer: NodeJS.Timeout | undefined;
+  let gitBranchAbort: AbortController | undefined;
+  let resolveGitBranchTimer: (() => void) | undefined;
   let state: PromptState | undefined;
   let traceAttributes: TraceAttributes = {};
   let gitBranch: string | undefined;
@@ -763,11 +767,13 @@ export default function (pi: ExtensionAPI) {
   // Async since the tracing deps load on demand. The shared in-flight promise
   // keeps concurrent callers (before_agent_start, idle /compact) from building
   // two providers; a failed load is retried on the next event.
-  const ensureRuntime = (): Promise<Runtime> => {
+  const ensureRuntime = (): Promise<Runtime | undefined> => {
+    if (disposed) return Promise.resolve(undefined);
     if (runtime && !runtime.shutdown) return Promise.resolve(runtime);
     if (!runtimeInit) {
       runtimeInit = loadTracingDeps()
         .then((deps) => {
+          if (disposed) return undefined;
           runtime = createRuntime(deps, config, () => traceAttributes);
           return runtime;
         })
@@ -899,28 +905,46 @@ export default function (pi: ExtensionAPI) {
     // defers pi.exec past startup: spawn() itself is synchronous and would
     // otherwise block session_start for ~10ms.
     gitBranchPromise = (async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise<void>((resolve) => {
+        resolveGitBranchTimer = resolve;
+        gitBranchTimer = setTimeout(() => {
+          gitBranchTimer = undefined;
+          resolveGitBranchTimer = undefined;
+          resolve();
+        }, 0);
+        gitBranchTimer.unref?.();
+      });
+      if (disposed) return;
+      gitBranchAbort = new AbortController();
       try {
-        const result = await pi.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { timeout: 1000 });
-        gitBranch = result.code === 0 ? result.stdout.trim() : undefined;
+        const result = await pi.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+          timeout: 1000,
+          signal: gitBranchAbort.signal,
+        });
+        if (!disposed) gitBranch = result.code === 0 ? result.stdout.trim() : undefined;
       } catch {
         gitBranch = undefined;
+      } finally {
+        gitBranchAbort = undefined;
       }
     })();
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
     debug("before_agent_start");
-    let rt: Runtime;
+    let rt: Runtime | undefined;
     try {
       rt = await ensureRuntime();
     } catch (error) {
       // Tracing must never break the session; skip this turn's trace.
-      console.error(`[pi-langfuse] tracing runtime unavailable: ${(error as Error).message}`);
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[pi-langfuse] tracing runtime unavailable: ${message}`);
       return;
     }
+    if (!rt || disposed || rt.shutdown) return;
     const { startObservation, LangfuseOtelSpanAttributes } = rt.deps;
     await gitBranchPromise;
+    if (disposed || rt.shutdown) return;
     debug("runtime ready");
     if (state) finalizeRoot({ cancelled: true });
 
@@ -1223,13 +1247,15 @@ export default function (pi: ExtensionAPI) {
     }
     // ensureRuntime is otherwise only called in before_agent_start; an idle
     // /compact in a fresh process would hit the unset tracer provider.
-    let rt: Runtime;
+    let rt: Runtime | undefined;
     try {
       rt = await ensureRuntime();
     } catch (error) {
-      console.error(`[pi-langfuse] tracing runtime unavailable for ${name}: ${(error as Error).message}`);
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[pi-langfuse] tracing runtime unavailable for ${name}: ${message}`);
       return;
     }
+    if (!rt || disposed || rt.shutdown) return;
     const { startObservation, LangfuseOtelSpanAttributes } = rt.deps;
     const sessionId = ctx.sessionManager.getSessionId();
     traceAttributes = externalTrace
@@ -1334,6 +1360,18 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (event) => {
+    disposed = true;
+    if (gitBranchTimer) {
+      clearTimeout(gitBranchTimer);
+      gitBranchTimer = undefined;
+    }
+    if (resolveGitBranchTimer) {
+      const resolve = resolveGitBranchTimer;
+      resolveGitBranchTimer = undefined;
+      resolve();
+    }
+    gitBranchAbort?.abort();
+    gitBranchAbort = undefined;
     if (state) finalizeRoot({ cancelled: true });
     const exitBudget = sessionHadImages ? EXIT_FLUSH_WITH_MEDIA_TIMEOUT_MS : FLUSH_TIMEOUT_MS;
     await flush(exitBudget);
