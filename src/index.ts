@@ -7,18 +7,13 @@ import {
   convertToLlm,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { LangfuseSpanProcessor } from "@langfuse/otel";
-import {
-  type LangfuseSpan,
-  type LangfuseGeneration,
-  LangfuseOtelSpanAttributes,
-  type LangfuseTool,
-  setLangfuseTracerProvider,
-  startObservation,
-} from "@langfuse/tracing";
+import type { LangfuseSpanProcessor } from "@langfuse/otel";
+import type { LangfuseSpan, LangfuseGeneration, LangfuseTool } from "@langfuse/tracing";
+// @opentelemetry/api is lightweight and TraceFlags is needed synchronously by
+// readInheritedParent() at factory time. The heavy runtime packages (langfuse
+// otel/tracing, resources, sdk-trace-node) are deferred to loadTracingDeps().
 import { type SpanContext, TraceFlags } from "@opentelemetry/api";
-import { defaultResource, detectResources, envDetector } from "@opentelemetry/resources";
-import { AlwaysOnSampler, NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import type { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 
 const EXTENSION_NAME = "@langfuse/pi-observability-plugin";
 const EXTENSION_VERSION = "0.1.2";
@@ -600,7 +595,54 @@ export function buildCostDetails(usage: PiUsage): Record<string, number> | undef
 
 type TraceAttributes = Record<string, string | string[]>;
 
+/**
+ * Heavy tracing packages, loaded on demand. Importing them at module top level
+ * cost ~120ms of pi startup even though no runtime exists until the first
+ * before_agent_start; deferring them keeps extension load and session_start fast.
+ */
+interface TracingDeps {
+  LangfuseSpanProcessor: typeof import("@langfuse/otel").LangfuseSpanProcessor;
+  LangfuseOtelSpanAttributes: typeof import("@langfuse/tracing").LangfuseOtelSpanAttributes;
+  setLangfuseTracerProvider: typeof import("@langfuse/tracing").setLangfuseTracerProvider;
+  startObservation: typeof import("@langfuse/tracing").startObservation;
+  defaultResource: typeof import("@opentelemetry/resources").defaultResource;
+  detectResources: typeof import("@opentelemetry/resources").detectResources;
+  envDetector: typeof import("@opentelemetry/resources").envDetector;
+  AlwaysOnSampler: typeof import("@opentelemetry/sdk-trace-node").AlwaysOnSampler;
+  NodeTracerProvider: typeof import("@opentelemetry/sdk-trace-node").NodeTracerProvider;
+}
+
+let tracingDepsPromise: Promise<TracingDeps> | undefined;
+
+function loadTracingDeps(): Promise<TracingDeps> {
+  if (!tracingDepsPromise) {
+    tracingDepsPromise = Promise.all([
+      import("@langfuse/otel"),
+      import("@langfuse/tracing"),
+      import("@opentelemetry/resources"),
+      import("@opentelemetry/sdk-trace-node"),
+    ])
+      .then(([otel, tracing, resources, sdkTraceNode]) => ({
+        LangfuseSpanProcessor: otel.LangfuseSpanProcessor,
+        LangfuseOtelSpanAttributes: tracing.LangfuseOtelSpanAttributes,
+        setLangfuseTracerProvider: tracing.setLangfuseTracerProvider,
+        startObservation: tracing.startObservation,
+        defaultResource: resources.defaultResource,
+        detectResources: resources.detectResources,
+        envDetector: resources.envDetector,
+        AlwaysOnSampler: sdkTraceNode.AlwaysOnSampler,
+        NodeTracerProvider: sdkTraceNode.NodeTracerProvider,
+      }))
+      .catch((error) => {
+        tracingDepsPromise = undefined; // let a later event retry
+        throw error;
+      });
+  }
+  return tracingDepsPromise;
+}
+
 interface Runtime {
+  deps: TracingDeps;
   processor: LangfuseSpanProcessor;
   provider: NodeTracerProvider;
   shutdown: boolean;
@@ -612,9 +654,19 @@ function isLangfuseSpan(span: { attributes: Record<string, unknown> }): boolean 
 }
 
 function createRuntime(
+  deps: TracingDeps,
   config: LangfuseConfig,
   resolveTraceAttributes: () => TraceAttributes,
 ): Runtime {
+  const {
+    LangfuseSpanProcessor,
+    NodeTracerProvider,
+    AlwaysOnSampler,
+    defaultResource,
+    detectResources,
+    envDetector,
+    setLangfuseTracerProvider,
+  } = deps;
   const redactSecrets = createSecretRedactor(config.publicKey, config.secretKey);
   const processor = new LangfuseSpanProcessor({
     publicKey: config.publicKey,
@@ -640,7 +692,7 @@ function createRuntime(
     spanLimits: { attributeValueLengthLimit: Infinity, attributeCountLimit: Infinity },
   });
   setLangfuseTracerProvider(provider);
-  return { processor, provider, shutdown: false };
+  return { deps, processor, provider, shutdown: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -686,6 +738,8 @@ export default function (pi: ExtensionAPI) {
   }
 
   let runtime: Runtime | undefined;
+  let runtimeInit: Promise<Runtime> | undefined;
+  let gitBranchPromise: Promise<void> | undefined;
   let state: PromptState | undefined;
   let traceAttributes: TraceAttributes = {};
   let gitBranch: string | undefined;
@@ -706,9 +760,23 @@ export default function (pi: ExtensionAPI) {
     [ENV_PARENT_EXTERNAL_TRACE]: process.env[ENV_PARENT_EXTERNAL_TRACE],
   };
 
-  const ensureRuntime = (): Runtime => {
-    if (!runtime || runtime.shutdown) runtime = createRuntime(config, () => traceAttributes);
-    return runtime;
+  // Async since the tracing deps load on demand. The shared in-flight promise
+  // keeps concurrent callers (before_agent_start, idle /compact) from building
+  // two providers; a failed load is retried on the next event.
+  const ensureRuntime = (): Promise<Runtime> => {
+    if (runtime && !runtime.shutdown) return Promise.resolve(runtime);
+    if (!runtimeInit) {
+      runtimeInit = loadTracingDeps()
+        .then((deps) => {
+          runtime = createRuntime(deps, config, () => traceAttributes);
+          return runtime;
+        })
+        .catch((error) => {
+          runtimeInit = undefined;
+          throw error;
+        });
+    }
+    return runtimeInit;
   };
 
   const resolveTurnNumber = (ctx: ExtensionContext, promptText: string): number => {
@@ -823,21 +891,37 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
     debug("session_start");
     if (ctx.hasUI) ctx.ui.setStatus("langfuse", "langfuse ✓");
-    try {
-      const result = await pi.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { timeout: 1000 });
-      gitBranch = result.code === 0 ? result.stdout.trim() : undefined;
-    } catch {
-      gitBranch = undefined;
-    }
+    // Kick off the branch lookup without blocking startup; before_agent_start
+    // awaits gitBranchPromise, so turn 1 still carries git_branch. The timer
+    // defers pi.exec past startup: spawn() itself is synchronous and would
+    // otherwise block session_start for ~10ms.
+    gitBranchPromise = (async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      try {
+        const result = await pi.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { timeout: 1000 });
+        gitBranch = result.code === 0 ? result.stdout.trim() : undefined;
+      } catch {
+        gitBranch = undefined;
+      }
+    })();
   });
 
-  pi.on("before_agent_start", (event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     debug("before_agent_start");
-    ensureRuntime();
-    debug("runtime ready"); 
+    let rt: Runtime;
+    try {
+      rt = await ensureRuntime();
+    } catch (error) {
+      // Tracing must never break the session; skip this turn's trace.
+      console.error(`[pi-langfuse] tracing runtime unavailable: ${(error as Error).message}`);
+      return;
+    }
+    const { startObservation, LangfuseOtelSpanAttributes } = rt.deps;
+    await gitBranchPromise;
+    debug("runtime ready");
     if (state) finalizeRoot({ cancelled: true });
 
     const sessionId = ctx.sessionManager.getSessionId();
@@ -1071,8 +1155,8 @@ export default function (pi: ExtensionAPI) {
     if (event.isError) state.sawError = true;
     state.turnImages.push(...images);
 
-    if (result?.usage) {
-      const usageObs = startObservation(
+    if (result?.usage && runtime) {
+      const usageObs = runtime.deps.startObservation(
         TOOL_USAGE_OBSERVATION_NAME,
         {
           usageDetails: buildUsageDetails(result.usage),
@@ -1116,7 +1200,7 @@ export default function (pi: ExtensionAPI) {
     });
   });
 
-  const emitSummarizationGeneration = (
+  const emitSummarizationGeneration = async (
     name: string,
     ctx: ExtensionContext,
     attributes: {
@@ -1127,9 +1211,9 @@ export default function (pi: ExtensionAPI) {
       metadata: Record<string, unknown>;
     },
     startedAt?: Date,
-  ): void => {
-    if (state) {
-      const obs = startObservation(name, attributes, {
+  ): Promise<void> => {
+    if (state && runtime) {
+      const obs = runtime.deps.startObservation(name, attributes, {
         asType: "generation",
         parentSpanContext: state.root.otelSpan.spanContext(),
         ...(startedAt ? { startTime: startedAt } : {}),
@@ -1139,7 +1223,14 @@ export default function (pi: ExtensionAPI) {
     }
     // ensureRuntime is otherwise only called in before_agent_start; an idle
     // /compact in a fresh process would hit the unset tracer provider.
-    ensureRuntime();
+    let rt: Runtime;
+    try {
+      rt = await ensureRuntime();
+    } catch (error) {
+      console.error(`[pi-langfuse] tracing runtime unavailable for ${name}: ${(error as Error).message}`);
+      return;
+    }
+    const { startObservation, LangfuseOtelSpanAttributes } = rt.deps;
     const sessionId = ctx.sessionManager.getSessionId();
     traceAttributes = externalTrace
       ? {}
@@ -1175,7 +1266,7 @@ export default function (pi: ExtensionAPI) {
     compactionStartedAt = new Date();
   });
 
-  pi.on("session_compact", (event, ctx) => {
+  pi.on("session_compact", async (event, ctx) => {
     const startedAt = compactionStartedAt;
     compactionStartedAt = undefined;
     const entry = event.compactionEntry as
@@ -1183,7 +1274,7 @@ export default function (pi: ExtensionAPI) {
       | undefined;
     const usage = entry?.usage;
     const summaryText = entry?.summary ?? "";
-    emitSummarizationGeneration(
+    await emitSummarizationGeneration(
       COMPACTION_OBSERVATION_NAME,
       ctx,
       {
@@ -1209,14 +1300,14 @@ export default function (pi: ExtensionAPI) {
   // Branch summaries (session tree navigation) are the second slice of pi's
   // "Tools/summaries" bucket: a real summarization call whose usage lands on
   // the BranchSummaryEntry that session_tree exposes.
-  pi.on("session_tree", (event, ctx) => {
+  pi.on("session_tree", async (event, ctx) => {
     const entry = event.summaryEntry as
       | { summary?: string; usage?: PiUsage; fromHook?: boolean }
       | undefined;
     if (!entry) return; // plain navigation without a summarization call
     const usage = entry.usage;
     const summaryText = entry.summary ?? "";
-    emitSummarizationGeneration(
+    await emitSummarizationGeneration(
       BRANCH_SUMMARY_OBSERVATION_NAME,
       ctx,
       {
@@ -1248,6 +1339,7 @@ export default function (pi: ExtensionAPI) {
     await flush(exitBudget);
     if (event.reason === "quit" && runtime && !runtime.shutdown) {
       runtime.shutdown = true;
+      runtimeInit = undefined; // a later ensureRuntime() must build a fresh provider
       try {
         let timer: NodeJS.Timeout | undefined;
         await Promise.race([
