@@ -17,6 +17,7 @@ describe("export failures", () => {
   let server: http.Server;
   let failing = true;
   let delayMs = 0;
+  let partial = false;
   let exports = 0;
   let mediaRequests = 0;
   let written: string[] = [];
@@ -31,7 +32,11 @@ describe("export failures", () => {
         else exports++;
         const status = failing ? 500 : 200;
         // No uploadUrl: the server already holds this image, so nothing is PUT.
-        const body = failing ? { message: "Internal Server Error" } : { mediaId: "known" };
+        const body = failing
+          ? { message: "Internal Server Error" }
+          : partial
+            ? { partialSuccess: { rejectedSpans: "1", errorMessage: "rejected" } }
+            : { mediaId: "known" };
         setTimeout(() => {
           res.writeHead(status, { "content-type": "application/json" });
           res.end(JSON.stringify(body));
@@ -56,6 +61,7 @@ describe("export failures", () => {
   beforeEach(() => {
     failing = true;
     delayMs = 0;
+    partial = false;
     exports = 0;
     mediaRequests = 0;
     written = [];
@@ -117,6 +123,30 @@ describe("export failures", () => {
     assert.equal(statuses.at(-1), "langfuse … (still sending)");
     await new Promise((r) => setTimeout(r, 2000));
     assert.match(statuses.at(-1)!, /^langfuse ✗ /);
+    await drain();
+    assert.deepEqual(written, []);
+  });
+
+  it("reports a batch that failed before the flush", async () => {
+    process.env.LANGFUSE_FLUSH_AT = "1"; // export each span as it ends
+    try {
+      const { turn, drain, statuses } = await startSession(true);
+      await turn([]);
+      await new Promise((r) => setTimeout(r, 1000));
+      assert.equal(statuses.at(-1), "langfuse ✗ Internal Server Error");
+      await drain();
+      assert.deepEqual(written, []);
+    } finally {
+      delete process.env.LANGFUSE_FLUSH_AT;
+    }
+  });
+
+  it("does not call a partly rejected trace sent", async () => {
+    const { turn, drain, statuses } = await startSession(true);
+    failing = false;
+    partial = true;
+    await turn([]);
+    assert.match(statuses.at(-1)!, /^langfuse ✗ .*rejected/);
     await drain();
     assert.deepEqual(written, []);
   });

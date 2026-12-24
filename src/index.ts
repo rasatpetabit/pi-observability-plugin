@@ -12,7 +12,7 @@ import type { LangfuseSpan, LangfuseGeneration, LangfuseTool } from "@langfuse/t
 // @opentelemetry/api is lightweight and TraceFlags is needed synchronously by
 // readInheritedParent() at factory time. The heavy runtime packages (langfuse
 // otel/tracing, resources, sdk-trace-node) are deferred to loadTracingDeps().
-import { type SpanContext, TraceFlags } from "@opentelemetry/api";
+import { diag, type SpanContext, TraceFlags } from "@opentelemetry/api";
 import type { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 
 const EXTENSION_NAME = "@langfuse/pi-observability-plugin";
@@ -678,6 +678,22 @@ function createRuntime(
   const sdkLogger = getGlobalLogger();
   sdkLogger.error = (message) => reportProblem(String(message));
   sdkLogger.warn = (message) => reportProblem(String(message));
+  // OpenTelemetry reports a batch that failed outside a flush, or was only partly
+  // accepted, through its own logger, which discards everything by default. Other
+  // warnings cover attempts it goes on to retry.
+  const ignore = () => {};
+  diag.setLogger(
+    {
+      error: (message) => reportProblem(/"message":"([^"]+)/.exec(message)?.[1] ?? message),
+      warn: (message, ...details) => {
+        if (message.startsWith("Received Partial Success")) reportProblem([message, ...details].join(" "));
+      },
+      info: ignore,
+      debug: ignore,
+      verbose: ignore,
+    },
+    { suppressOverrideMessage: true },
+  );
   const processor = new LangfuseSpanProcessor({
     publicKey: config.publicKey,
     secretKey: config.secretKey,
