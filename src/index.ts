@@ -601,6 +601,7 @@ type TraceAttributes = Record<string, string | string[]>;
  * before_agent_start; deferring them keeps extension load and session_start fast.
  */
 interface TracingDeps {
+  getGlobalLogger: typeof import("@langfuse/core").getGlobalLogger;
   LangfuseSpanProcessor: typeof import("@langfuse/otel").LangfuseSpanProcessor;
   LangfuseOtelSpanAttributes: typeof import("@langfuse/tracing").LangfuseOtelSpanAttributes;
   setLangfuseTracerProvider: typeof import("@langfuse/tracing").setLangfuseTracerProvider;
@@ -617,12 +618,14 @@ let tracingDepsPromise: Promise<TracingDeps> | undefined;
 function loadTracingDeps(): Promise<TracingDeps> {
   if (!tracingDepsPromise) {
     tracingDepsPromise = Promise.all([
+      import("@langfuse/core"),
       import("@langfuse/otel"),
       import("@langfuse/tracing"),
       import("@opentelemetry/resources"),
       import("@opentelemetry/sdk-trace-node"),
     ])
-      .then(([otel, tracing, resources, sdkTraceNode]) => ({
+      .then(([core, otel, tracing, resources, sdkTraceNode]) => ({
+        getGlobalLogger: core.getGlobalLogger,
         LangfuseSpanProcessor: otel.LangfuseSpanProcessor,
         LangfuseOtelSpanAttributes: tracing.LangfuseOtelSpanAttributes,
         setLangfuseTracerProvider: tracing.setLangfuseTracerProvider,
@@ -657,8 +660,10 @@ function createRuntime(
   deps: TracingDeps,
   config: LangfuseConfig,
   resolveTraceAttributes: () => TraceAttributes,
+  reportProblem: (message: string) => void,
 ): Runtime {
   const {
+    getGlobalLogger,
     LangfuseSpanProcessor,
     NodeTracerProvider,
     AlwaysOnSampler,
@@ -668,6 +673,11 @@ function createRuntime(
     setLangfuseTracerProvider,
   } = deps;
   const redactSecrets = createSecretRedactor(config.publicKey, config.secretKey);
+  // The SDK logs with console.error, which lands on top of pi's TUI once per
+  // failed upload for as long as the backend is down.
+  const sdkLogger = getGlobalLogger();
+  sdkLogger.error = (message) => reportProblem(String(message));
+  sdkLogger.warn = (message) => reportProblem(String(message));
   const processor = new LangfuseSpanProcessor({
     publicKey: config.publicKey,
     secretKey: config.secretKey,
@@ -748,6 +758,9 @@ export default function (pi: ExtensionAPI) {
   let traceAttributes: TraceAttributes = {};
   let gitBranch: string | undefined;
   let sessionHadImages = false;
+  let ui: ExtensionContext["ui"] | undefined;
+  let problemsSinceFlush = 0;
+  let outageReported = false;
   let fallbackTurnCounter = 0;
   let lastPromptText = "";
   let lastContextHistory: ChatMlMessage[] | undefined;
@@ -764,6 +777,25 @@ export default function (pi: ExtensionAPI) {
     [ENV_PARENT_EXTERNAL_TRACE]: process.env[ENV_PARENT_EXTERNAL_TRACE],
   };
 
+  const setStatus = (text: string) => {
+    try {
+      ui?.setStatus("langfuse", text);
+    } catch {
+      // A replaced session leaves its UI stale; the next event brings a new one.
+    }
+  };
+
+  // The TUI owns the terminal, so a problem goes to the footer. Without a UI it
+  // is one stderr line per outage; `flush` ends the outage on a clean export.
+  const reportProblem = (message: string) => {
+    problemsSinceFlush++;
+    debug("problem", message);
+    const reason = message.split("\n", 1)[0]!.slice(0, 120);
+    if (ui) setStatus(`langfuse ✗ ${reason}`);
+    else if (!outageReported) console.error(`[pi-langfuse] traces are not being saved: ${reason}`);
+    outageReported = true;
+  };
+
   // Async since the tracing deps load on demand. The shared in-flight promise
   // keeps concurrent callers (before_agent_start, idle /compact) from building
   // two providers; a failed load is retried on the next event.
@@ -774,7 +806,7 @@ export default function (pi: ExtensionAPI) {
       runtimeInit = loadTracingDeps()
         .then((deps) => {
           if (disposed) return undefined;
-          runtime = createRuntime(deps, config, () => traceAttributes);
+          runtime = createRuntime(deps, config, () => traceAttributes, reportProblem);
           return runtime;
         })
         .catch((error) => {
@@ -875,8 +907,9 @@ export default function (pi: ExtensionAPI) {
   // lives on and the upload finishes in the background.
   const FLUSH_TIMEOUT_MS = 3000;
   const EXIT_FLUSH_WITH_MEDIA_TIMEOUT_MS = 15000;
-  const flush = async (budgetMs: number = FLUSH_TIMEOUT_MS) => {
-    if (!runtime) return;
+  // Resolves true only when everything recorded since the last flush was accepted.
+  const flush = async (budgetMs: number = FLUSH_TIMEOUT_MS): Promise<boolean> => {
+    if (!runtime) return false;
     try {
       let timer: NodeJS.Timeout | undefined;
       const raced = await Promise.race([
@@ -888,18 +921,24 @@ export default function (pi: ExtensionAPI) {
       ]);
       if (timer) clearTimeout(timer);
       if (raced === "timeout" && sessionHadImages) {
-        console.error(
-          `[pi-langfuse] flush timed out after ${budgetMs}ms with media pending — images may be missing from the trace`,
-        );
+        reportProblem(`flush timed out after ${budgetMs}ms with media pending`);
       }
-    } catch {
+      const clean = raced === "done" && problemsSinceFlush === 0;
+      if (clean) outageReported = false;
+      return clean;
+    } catch (error) {
       // Tracing must never break the session.
+      reportProblem(error instanceof Error ? error.message : String(error));
+      return false;
+    } finally {
+      problemsSinceFlush = 0;
     }
   };
 
   pi.on("session_start", (_event, ctx) => {
     debug("session_start");
-    if (ctx.hasUI) ctx.ui.setStatus("langfuse", "langfuse ✓");
+    ui = ctx.hasUI ? ctx.ui : undefined;
+    setStatus("langfuse ✓");
     // Kick off the branch lookup without blocking startup; before_agent_start
     // awaits gitBranchPromise, so turn 1 still carries git_branch. The timer
     // defers pi.exec past startup: spawn() itself is synchronous and would
@@ -938,7 +977,7 @@ export default function (pi: ExtensionAPI) {
     } catch (error) {
       // Tracing must never break the session; skip this turn's trace.
       const message = error instanceof Error ? error.message : String(error);
-      console.error(`[pi-langfuse] tracing runtime unavailable: ${message}`);
+      reportProblem(`tracing runtime unavailable: ${message}`);
       return;
     }
     if (!rt || disposed || rt.shutdown) return;
@@ -1252,7 +1291,7 @@ export default function (pi: ExtensionAPI) {
       rt = await ensureRuntime();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error(`[pi-langfuse] tracing runtime unavailable for ${name}: ${message}`);
+      reportProblem(`tracing runtime unavailable for ${name}: ${message}`);
       return;
     }
     if (!rt || disposed || rt.shutdown) return;
@@ -1355,8 +1394,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (_event, ctx) => {
     if (!state) return;
     finalizeRoot({ cancelled: false });
-    await flush();
-    if (ctx.hasUI) ctx.ui.setStatus("langfuse", "langfuse ✓ (trace sent)");
+    ui = ctx.hasUI ? ctx.ui : undefined;
+    if (await flush()) setStatus("langfuse ✓ (trace sent)");
   });
 
   pi.on("session_shutdown", async (event) => {
