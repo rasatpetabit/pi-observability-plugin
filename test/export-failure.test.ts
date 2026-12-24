@@ -17,7 +17,7 @@ describe("export failures", () => {
   let server: http.Server;
   let failing = true;
   let delayMs = 0;
-  let partial = false;
+  let rejectedSpans: string | undefined;
   let exports = 0;
   let mediaRequests = 0;
   let written: string[] = [];
@@ -34,8 +34,8 @@ describe("export failures", () => {
         // No uploadUrl: the server already holds this image, so nothing is PUT.
         const body = failing
           ? { message: "Internal Server Error" }
-          : partial
-            ? { partialSuccess: { rejectedSpans: "1", errorMessage: "rejected" } }
+          : rejectedSpans
+            ? { partialSuccess: { rejectedSpans, errorMessage: "from the server" } }
             : { mediaId: "known" };
         setTimeout(() => {
           res.writeHead(status, { "content-type": "application/json" });
@@ -61,7 +61,7 @@ describe("export failures", () => {
   beforeEach(() => {
     failing = true;
     delayMs = 0;
-    partial = false;
+    rejectedSpans = undefined;
     exports = 0;
     mediaRequests = 0;
     written = [];
@@ -144,9 +144,12 @@ describe("export failures", () => {
   it("does not call a partly rejected trace sent", async () => {
     const { turn, drain, statuses } = await startSession(true);
     failing = false;
-    partial = true;
+    rejectedSpans = "0"; // a warning only: every span was accepted
     await turn([]);
-    assert.match(statuses.at(-1)!, /^langfuse ✗ .*rejected/);
+    assert.equal(statuses.at(-1), "langfuse ✓ (trace sent)");
+    rejectedSpans = "1";
+    await turn([]);
+    assert.match(statuses.at(-1)!, /^langfuse ✗ .*rejectedSpans/);
     await drain();
     assert.deepEqual(written, []);
   });

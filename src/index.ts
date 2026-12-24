@@ -686,7 +686,9 @@ function createRuntime(
     {
       error: (message) => reportProblem(/"message":"([^"]+)/.exec(message)?.[1] ?? message),
       warn: (message, ...details) => {
-        if (message.startsWith("Received Partial Success")) reportProblem([message, ...details].join(" "));
+        // A partial success with nothing rejected only carries a server warning.
+        const text = [message, ...details].join(" ");
+        if (/^Received Partial Success.*"rejectedSpans":"?[1-9]/.test(text)) reportProblem(text);
       },
       info: ignore,
       debug: ignore,
