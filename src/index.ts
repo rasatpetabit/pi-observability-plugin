@@ -912,16 +912,25 @@ export default function (pi: ExtensionAPI) {
     if (!runtime) return false;
     try {
       let timer: NodeJS.Timeout | undefined;
+      let timedOut = false;
+      const exported = runtime.processor.forceFlush().then(() => "done" as const);
+      // A slow backend can reject after the race is over, when nothing awaits it.
+      exported.catch((error) => {
+        if (timedOut) reportProblem(error instanceof Error ? error.message : String(error));
+      });
       const raced = await Promise.race([
-        runtime.processor.forceFlush().then(() => "done" as const),
+        exported,
         new Promise<"timeout">((resolve) => {
           timer = setTimeout(() => resolve("timeout"), budgetMs);
           timer.unref?.();
         }),
       ]);
       if (timer) clearTimeout(timer);
-      if (raced === "timeout" && sessionHadImages) {
+      timedOut = raced === "timeout";
+      if (timedOut && sessionHadImages) {
         reportProblem(`flush timed out after ${budgetMs}ms with media pending`);
+      } else if (timedOut) {
+        setStatus("langfuse … (still sending)");
       }
       const clean = raced === "done" && problemsSinceFlush === 0;
       if (clean) outageReported = false;

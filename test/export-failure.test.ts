@@ -16,6 +16,7 @@ type Handler = (event: unknown, ctx: unknown) => unknown;
 describe("export failures", () => {
   let server: http.Server;
   let failing = true;
+  let delayMs = 0;
   let exports = 0;
   let mediaRequests = 0;
   let written: string[] = [];
@@ -28,9 +29,13 @@ describe("export failures", () => {
       req.on("end", () => {
         if (req.url?.includes("/media")) mediaRequests++;
         else exports++;
-        res.writeHead(failing ? 500 : 200, { "content-type": "application/json" });
+        const status = failing ? 500 : 200;
         // No uploadUrl: the server already holds this image, so nothing is PUT.
-        res.end(JSON.stringify(failing ? { message: "Internal Server Error" } : { mediaId: "known" }));
+        const body = failing ? { message: "Internal Server Error" } : { mediaId: "known" };
+        setTimeout(() => {
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify(body));
+        }, delayMs);
       });
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -50,6 +55,7 @@ describe("export failures", () => {
 
   beforeEach(() => {
     failing = true;
+    delayMs = 0;
     exports = 0;
     mediaRequests = 0;
     written = [];
@@ -74,11 +80,8 @@ describe("export failures", () => {
       ui: { setStatus: (_key: string, text: string) => void statuses.push(text) },
     };
     await handlers.session_start!({}, ctx);
-    const turn = async () => {
-      await handlers.before_agent_start!(
-        { prompt: "look", images: [{ type: "image", data: PNG, mimeType: "image/png" }] },
-        ctx,
-      );
+    const turn = async (images = [{ type: "image", data: PNG, mimeType: "image/png" }]) => {
+      await handlers.before_agent_start!({ prompt: "look", images }, ctx);
       await handlers.agent_settled!({}, ctx);
     };
     // The media client retries for longer than one turn's flush budget.
@@ -99,6 +102,21 @@ describe("export failures", () => {
     await turn(); // reports what failed since the last flush
     await turn();
     assert.equal(statuses.at(-1), "langfuse ✓ (trace sent)");
+    await drain();
+    assert.deepEqual(written, []);
+  });
+
+  it("replaces an earlier success when a slow backend rejects late", async () => {
+    const { turn, drain, statuses } = await startSession(true);
+    failing = false;
+    await turn([]);
+    assert.equal(statuses.at(-1), "langfuse ✓ (trace sent)");
+    failing = true;
+    delayMs = 4000; // past the 3s flush budget, inside the exporter's 5s timeout
+    await turn([]);
+    assert.equal(statuses.at(-1), "langfuse … (still sending)");
+    await new Promise((r) => setTimeout(r, 2000));
+    assert.match(statuses.at(-1)!, /^langfuse ✗ /);
     await drain();
     assert.deepEqual(written, []);
   });
