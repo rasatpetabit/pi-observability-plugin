@@ -9,11 +9,14 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { LangfuseSpanProcessor } from "@langfuse/otel";
 import type { LangfuseSpan, LangfuseGeneration, LangfuseTool } from "@langfuse/tracing";
-// @opentelemetry/api is lightweight and TraceFlags is needed synchronously by
-// readInheritedParent() at factory time. The heavy runtime packages (langfuse
-// otel/tracing, resources, sdk-trace-node) are deferred to loadTracingDeps().
-import { diag, type SpanContext, TraceFlags } from "@opentelemetry/api";
+// All OTel and Langfuse runtime packages (including @opentelemetry/api) are
+// deferred to loadTracingDeps(). TraceFlags.SAMPLED is the W3C trace-context
+// bit 0x01, inlined below so readInheritedParent() and publishParentContext()
+// never pull @opentelemetry/api on the extension startup path.
+import type { SpanContext } from "@opentelemetry/api";
 import type { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+
+const TRACE_FLAG_SAMPLED = 0x01;
 
 const EXTENSION_NAME = "@langfuse/pi-observability-plugin";
 const EXTENSION_VERSION = "0.1.2";
@@ -76,7 +79,7 @@ export function readInheritedParent(env: NodeJS.ProcessEnv = process.env): Inher
     spanContext: {
       traceId: parent.traceId,
       spanId: parent.spanId,
-      traceFlags: TraceFlags.SAMPLED,
+      traceFlags: TRACE_FLAG_SAMPLED,
       isRemote: true,
     },
     sessionId: env[ENV_PARENT_SESSION_ID]?.trim() || undefined,
@@ -601,6 +604,7 @@ type TraceAttributes = Record<string, string | string[]>;
  * before_agent_start; deferring them keeps extension load and session_start fast.
  */
 interface TracingDeps {
+  diag: typeof import("@opentelemetry/api").diag;
   getGlobalLogger: typeof import("@langfuse/core").getGlobalLogger;
   LangfuseSpanProcessor: typeof import("@langfuse/otel").LangfuseSpanProcessor;
   LangfuseOtelSpanAttributes: typeof import("@langfuse/tracing").LangfuseOtelSpanAttributes;
@@ -618,13 +622,15 @@ let tracingDepsPromise: Promise<TracingDeps> | undefined;
 function loadTracingDeps(): Promise<TracingDeps> {
   if (!tracingDepsPromise) {
     tracingDepsPromise = Promise.all([
+      import("@opentelemetry/api"),
       import("@langfuse/core"),
       import("@langfuse/otel"),
       import("@langfuse/tracing"),
       import("@opentelemetry/resources"),
       import("@opentelemetry/sdk-trace-node"),
     ])
-      .then(([core, otel, tracing, resources, sdkTraceNode]) => ({
+      .then(([otelApi, core, otel, tracing, resources, sdkTraceNode]) => ({
+        diag: otelApi.diag,
         getGlobalLogger: core.getGlobalLogger,
         LangfuseSpanProcessor: otel.LangfuseSpanProcessor,
         LangfuseOtelSpanAttributes: tracing.LangfuseOtelSpanAttributes,
@@ -663,6 +669,7 @@ function createRuntime(
   reportProblem: (message: string) => void,
 ): Runtime {
   const {
+    diag,
     getGlobalLogger,
     LangfuseSpanProcessor,
     NodeTracerProvider,
@@ -879,7 +886,7 @@ export default function (pi: ExtensionAPI) {
     const ctx = root.otelSpan.spanContext();
     // Do not publish a root that the sampler dropped. Child spans would point
     // to a trace with no exported root.
-    if (!(ctx.traceFlags & TraceFlags.SAMPLED)) return;
+    if (!(ctx.traceFlags & TRACE_FLAG_SAMPLED)) return;
     delete process.env[ENV_TRACEPARENT];
     process.env[ENV_PARENT_TRACE_ID] = ctx.traceId;
     process.env[ENV_PARENT_SPAN_ID] = ctx.spanId;

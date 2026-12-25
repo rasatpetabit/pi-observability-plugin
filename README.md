@@ -112,12 +112,14 @@ genuinely missing. To remove stored keys, delete `~/.pi/agent/langfuse.json`.
 ```bash
 pnpm install
 pnpm run typecheck
+pnpm run build
 pnpm test
 ```
 
-The package ships raw TypeScript and pi reads `src/index.ts` directly, so there
-is no build step. Therefore `files` in `package.json` holds only `src`,
-`README.md` and `LICENSE`.
+The package compiles `src/index.ts` to `dist/index.js` (`pnpm run build`, also
+invoked automatically by `prepack` and `pnpm test`) so pi loads compiled JS
+directly without runtime TypeScript transpilation. `files` in `package.json`
+includes `dist`, `src`, `README.md`, and `LICENSE`.
 
 To run a local checkout against pi:
 
